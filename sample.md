@@ -1,61 +1,87 @@
 # Professional Markdown Reader Demo
 
-Welcome to the **Professional Markdown Reader**! This application demonstrates advanced features for reading and viewing markdown files.
+Welcome to the **Markdown Pro Reader**! This document demonstrates the reader's features.
 
-## Features Included
+## Features
 
-- ✅ Glassmorphism UI design
-- ✅ Mermaid diagram support 
-- ✅ Dynamic background themes
-- ✅ Dark/light theme toggle
-- 🔍 Fullscreen view for diagrams
-- 💾 Export diagrams as images (conceptual)
+- ✅ Outline navigation (sidebar TOC with scrollspy)
+- ✅ In-document search (`Ctrl+F`, Enter / Shift+Enter to cycle)
+- ✅ Reading progress bar + word count + estimated reading time
+- ✅ Syntax-highlighted code blocks with one-click copy
+- ✅ Mermaid diagrams: fullscreen view, PNG / SVG export
+- ✅ Drag & drop, recent files, CLI file argument
+- ✅ Dark / light themes with adjustable accent hue
+- ✅ Export rendered HTML (`Ctrl+S`) and print to PDF (`Ctrl+P`)
+- ✅ Image lightbox with zoom & pan
 
-## Example Mermaid Diagrams
+## Tables (GFM)
 
-Here's a simple flowchart:
+| Feature | Shortcut | Notes |
+|---------|----------|-------|
+| Open file | `Ctrl+O` | Also drag & drop a `.md` file |
+| Search | `Ctrl+F` | Enter = next, Shift+Enter = previous |
+| Theme toggle | `Ctrl+D` | Dark / light |
+| Font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Persisted across sessions |
+| Sidebar | `Ctrl+B` | Show / hide |
+
+## Task list
+
+- [x] Outline & scrollspy
+- [x] Full-text search with hit counter
+- [ ] Footnotes support
+- [ ] Multi-tab reading
+
+## Code blocks
+
+```javascript
+// Syntax highlighting is now actually working (marked v18 dropped the
+// `highlight` option — the renderer post-processes with highlight.js)
+function debounce(fn, ms = 200) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(null, args), ms);
+  };
+}
+```
+
+```python
+def fib(n: int) -> int:
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+```
+
+## Mermaid diagrams
 
 ```mermaid
 graph TD
-    A[Start] --> B{Decision}
-    B -->|Yes| C[Process]
-    B -->|No| D[Exit]
-    C --> E[Output]
-    D --> E
+    A[Start] --> B{Search query?}
+    B -->|Yes| C[Highlight matches]
+    B -->|No| D[Read document]
+    C --> E[Enter: next hit]
+    E --> B
+    D --> F[Progress bar updates]
 ```
-
-And here's a sequence diagram:
 
 ```mermaid
 sequenceDiagram
     participant User
-    participant App
-    participant DB
-    
-    User->>App: Login
-    App->>DB: Verify credentials
-    DB-->>App: Response
-    App->>User: Show dashboard
+    participant Renderer
+    participant Main
+    User->>Renderer: Ctrl+S (export HTML)
+    Renderer->>Main: save-file IPC
+    Main->>Main: showSaveDialog + write
+    Main-->>Renderer: saved path
+    Renderer-->>User: toast ✓
 ```
 
-## Getting Started
+## Blockquote
 
-To use this application:
+> A good reader disappears behind the content.
+> — every markdown reader author, eventually
 
-1. Open the app
-2. Click "Open Markdown File" 
-3. Select a markdown file
-4. View rendered content with Mermaid diagrams
-5. Use the controls to:
-   - Change background theme hue
-   - Toggle dark/light mode
-   - View diagrams in fullscreen
-   - Export diagrams (conceptual)
+---
 
-## Customization
-
-The application supports:
-
-- **Dynamic Backgrounds**: Adjust the color theme using the hue slider
-- **Dark Mode**: Toggle between light and dark themes
-- **Mermaid Support**: Automatically renders flowcharts, sequence diagrams, etc.
+Open `sample.md` from any other location to test **recent files**, and try dragging a `.md` file onto the window.

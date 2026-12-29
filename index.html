@@ -1,70 +1,146 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Professional Markdown Reader</title>
+    <title>Markdown Pro Reader</title>
+    <link id="hljs-theme" rel="stylesheet" href="node_modules/highlight.js/styles/github-dark.min.css">
     <link rel="stylesheet" href="style.css">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
 </head>
 <body>
     <div id="app">
         <!-- Custom Title Bar -->
         <header id="title-bar">
             <div class="drag-region">
+                <button id="btn-sidebar" class="icon-btn" title="Toggle sidebar (Ctrl+B)">☰</button>
                 <span class="app-title">Markdown Pro Reader</span>
+                <span id="current-file" class="current-file" title=""></span>
+            </div>
+            <div class="title-actions">
+                <button id="btn-search" class="icon-btn" title="Search (Ctrl+F)">🔍</button>
+                <button id="btn-export-html" class="icon-btn" title="Export HTML (Ctrl+S)">⬇️</button>
+                <button id="btn-print" class="icon-btn" title="Print (Ctrl+P)">🖨️</button>
             </div>
             <div class="window-controls">
-                <button id="btn-minimize">—</button>
-                <button id="btn-maximize">▢</button>
-                <button id="btn-close">×</button>
+                <button id="btn-minimize" title="Minimize">—</button>
+                <button id="btn-maximize" title="Maximize">▢</button>
+                <button id="btn-close" title="Close">×</button>
             </div>
         </header>
 
+        <!-- Reading progress -->
+        <div id="progress-track"><div id="progress-bar"></div></div>
+
         <main id="main-container">
-            <!-- Control Panel -->
-            <aside id="control-panel">
-                <div class="panel-section">
-                    <h3>Files</h3>
-                    <button id="btn-open" class="primary-btn">Open Markdown File</button>
-                </div>
-                <div class="panel-section">
-                    <h3>Appearance</h3>
-                    <label for="bg-color">Theme Hue</label>
-                    <input type="range" id="bg-hue" min="0" max="360" value="210">
-                    <button id="btn-random-bg" class="secondary-btn">Random Background</button>
-                </div>
-                <div class="panel-section">
-                    <h3>Theme</h3>
-                    <button id="btn-toggle-theme" class="secondary-btn">Toggle Dark Theme</button>
-                </div>
-                <div class="panel-section footer">
-                    <p>v1.0.0 | Glassmorphism UI</p>
-                </div>
+            <!-- Sidebar -->
+            <aside id="sidebar">
+                <section class="panel-section">
+                    <h3>文件 Files</h3>
+                    <button id="btn-open" class="primary-btn">打开 Markdown 文件…<span class="kbd-hint">Ctrl+O</span></button>
+                    <p class="hint">支持拖拽 .md 文件到窗口打开</p>
+                    <ul id="recent-list" class="recent-list"></ul>
+                </section>
+
+                <section class="panel-section toc-section">
+                    <h3>大纲 Outline</h3>
+                    <nav id="toc" class="toc"><p class="hint">打开文件后显示目录</p></nav>
+                </section>
+
+                <section class="panel-section">
+                    <h3>外观 Appearance</h3>
+                    <div class="control-row">
+                        <button id="btn-toggle-theme" class="secondary-btn" title="Toggle dark/light (Ctrl+D)">🌓 切换主题</button>
+                    </div>
+                    <label for="bg-hue">主题色相 Accent hue</label>
+                    <div class="control-row">
+                        <input type="range" id="bg-hue" min="0" max="360" value="210">
+                        <button id="btn-random-bg" class="secondary-btn small" title="Random hue">🎲</button>
+                    </div>
+                    <label>正文字号 Font size <span id="font-size-label" class="muted"></span></label>
+                    <div class="control-row">
+                        <button id="btn-font-dec" class="secondary-btn small" title="Decrease (Ctrl+-)">A−</button>
+                        <button id="btn-font-reset" class="secondary-btn small" title="Reset (Ctrl+0)">A</button>
+                        <button id="btn-font-inc" class="secondary-btn small" title="Increase (Ctrl+=)">A+</button>
+                    </div>
+                </section>
+
+                <section class="panel-section">
+                    <h3>快捷键 Shortcuts</h3>
+                    <ul class="shortcut-list">
+                        <li><kbd>Ctrl+O</kbd> 打开文件</li>
+                        <li><kbd>Ctrl+F</kbd> 文内搜索</li>
+                        <li><kbd>Ctrl+S</kbd> 导出 HTML</li>
+                        <li><kbd>Ctrl+P</kbd> 打印 / PDF</li>
+                        <li><kbd>Ctrl+D</kbd> 深色/浅色</li>
+                        <li><kbd>Ctrl+B</kbd> 侧边栏</li>
+                        <li><kbd>Ctrl+±/0</kbd> 字号缩放</li>
+                        <li><kbd>Esc</kbd> 关闭搜索/弹层</li>
+                    </ul>
+                </section>
+
+                <div class="panel-section footer"><p>v1.1.0</p></div>
             </aside>
 
-            <!-- Content Area -->
-            <section id="content-viewer">
-                <div id="markdown-body" class="markdown-body">
-                    <div class="welcome-screen">
-                        <h1>Welcome to Markdown Pro</h1>
-                        <p>Please open a markdown file to start reading.</p>
-                    </div>
+            <!-- Content area -->
+            <section id="content-wrap">
+                <div id="search-bar" class="search-bar" hidden>
+                    <input id="search-input" type="search" placeholder="搜索文档… (Enter 下一个 / Shift+Enter 上一个)" autocomplete="off">
+                    <span id="search-count" class="search-count"></span>
+                    <button id="search-prev" class="icon-btn" title="Previous (Shift+Enter)">▲</button>
+                    <button id="search-next" class="icon-btn" title="Next (Enter)">▼</button>
+                    <button id="search-close" class="icon-btn" title="Close (Esc)">✕</button>
                 </div>
+
+                <div id="content-viewer">
+                    <article id="markdown-body" class="markdown-body">
+                        <div class="welcome-screen">
+                            <h1>Markdown Pro Reader</h1>
+                            <p class="welcome-sub">一个功能完整的 Markdown 阅读器</p>
+                            <div id="drop-zone" class="drop-zone">
+                                <p class="drop-icon">📄</p>
+                                <p>拖拽 <code>.md</code> 文件到这里</p>
+                                <p class="hint">或</p>
+                                <button id="btn-open-welcome" class="primary-btn">浏览文件…</button>
+                            </div>
+                            <p class="hint">功能：大纲导航 · 文内搜索 · 阅读进度 · 字数统计 · Mermaid 图表（全屏/导出 PNG/SVG）· 导出 HTML · 打印 · 深色主题</p>
+                        </div>
+                    </article>
+                </div>
+                <button id="btn-back-top" class="back-top" title="回到顶部" hidden>↑</button>
             </section>
         </main>
 
-        <!-- Fullscreen Mermaid Dialog -->
-        <dialog id="mermaid-fullscreen" class="fullscreen-dialog">
-            <button id="btn-close-fullscreen">×</button>
-            <div id="fullscreen-content"></div>
-        </dialog>
+        <!-- Status bar -->
+        <footer id="status-bar">
+            <span id="status-file" class="status-item">未打开文件</span>
+            <span class="status-spacer"></span>
+            <span id="status-words" class="status-item"></span>
+            <span id="status-reading" class="status-item"></span>
+            <span id="status-progress" class="status-item">0%</span>
+        </footer>
     </div>
 
-    <!-- Libraries -->
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+    <!-- Image lightbox -->
+    <div id="lightbox" class="lightbox" hidden>
+        <img id="lightbox-img" alt="">
+        <p class="lightbox-hint">滚轮缩放 · 拖拽移动 · 双击复位 · 点击空白处或 Esc 关闭</p>
+    </div>
+
+    <!-- Toast notifications -->
+    <div id="toasts" class="toasts"></div>
+
+    <!-- Fullscreen Mermaid dialog -->
+    <dialog id="mermaid-fullscreen" class="fullscreen-dialog">
+        <div class="fullscreen-toolbar">
+            <span class="hint">滚轮缩放（最高 20×）· 拖拽平移 · 双击复位 · Esc 关闭</span>
+            <button id="btn-close-fullscreen" class="secondary-btn">✕ 关闭</button>
+        </div>
+        <div id="fullscreen-content"></div>
+    </dialog>
+
+    <!-- Libraries: local (offline-ready), no CDN -->
+    <script src="node_modules/marked/lib/marked.umd.js"></script>
+    <script src="node_modules/mermaid/dist/mermaid.min.js"></script>
     <script src="renderer.js"></script>
 </body>
-</html> 
+</html>
