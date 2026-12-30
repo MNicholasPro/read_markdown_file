@@ -144,3 +144,8 @@ ipcMain.handle('save-file', async (event, { defaultPath, filters, data, encoding
 ipcMain.on('open-external', (_event, url) => {
   if (/^https?:\/\//i.test(url)) shell.openExternal(url);
 });
+
+// Reveal a file in the system file manager (history / favorites context action)
+ipcMain.on('show-in-folder', (_event, filePath) => {
+  if (isRealFile(filePath)) shell.showItemInFolder(filePath);
+});

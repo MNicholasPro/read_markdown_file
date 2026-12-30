@@ -5,6 +5,12 @@ const { app, BrowserWindow } = require('electron');
 const path = require('path');
 const assert = require('assert');
 
+// Fail fast instead of hanging if a renderer-side rejection escapes a step
+process.on('unhandledRejection', (reason) => {
+    console.error('\nUNHANDLED REJECTION in harness:', reason);
+    app.exit(1);
+});
+
 const sample = path.join(__dirname, '..', 'sample.md');
 let win;
 let failures = 0;
@@ -106,6 +112,23 @@ app.whenReady().then(async () => {
     ok('font size increments persist', font.afterInc === '19', JSON.stringify(font));
     ok('font size resets', font.afterReset === '17');
 
+    // 8b. Sidebar toggle regression: the ☰ button sits inside the title bar's
+    // -webkit-app-region: drag area. Without an explicit no-drag on the button,
+    // real mouse clicks are swallowed by the window-drag hit-test and the
+    // handler never fires. Assert both the CSS escape hatch and the JS wiring.
+    const sidebar = await win.webContents.executeJavaScript(`(() => {
+        const btn = document.getElementById('btn-sidebar');
+        const region = getComputedStyle(btn).getPropertyValue('-webkit-app-region').trim();
+        const wasHidden = document.body.classList.contains('sidebar-hidden');
+        btn.click();
+        const afterFirst = document.body.classList.contains('sidebar-hidden');
+        btn.click();
+        const afterSecond = document.body.classList.contains('sidebar-hidden');
+        return { region, wasHidden, afterFirst, afterSecond };
+    })()`);
+    ok('sidebar button escapes the window drag region', sidebar.region === 'no-drag', JSON.stringify(sidebar));
+    ok('sidebar button click hides then restores sidebar', sidebar.afterFirst !== sidebar.wasHidden && sidebar.afterSecond === sidebar.wasHidden, JSON.stringify(sidebar));
+
     // 9. Word count / status bar
     const status = await win.webContents.executeJavaScript(`({
         file: document.getElementById('status-file').textContent,
@@ -116,9 +139,228 @@ app.whenReady().then(async () => {
     ok('status bar shows word count', /字数/.test(status.words), status.words);
     ok('status bar shows reading time', /分钟/.test(status.reading), status.reading);
 
-    // 10. Recent files recorded
-    const recent = await win.webContents.executeJavaScript(`document.querySelectorAll('#recent-list button').length`);
-    ok('recent files list populated', recent >= 1, `got ${recent}`);
+    // 10. History & collections library
+    const lib = await win.webContents.executeJavaScript(`(async () => {
+        // Clean slate for determinism (E2E may run against a persisted profile)
+        localStorage.removeItem('mpr-history');
+        localStorage.removeItem('mpr-favorites');
+        localStorage.removeItem('mpr-collections');
+        localStorage.removeItem('mpr-active-collection');
+        localStorage.removeItem('mpr-readpos');
+        state.activeCollectionId = 'default';
+        renderLibrary();
+        updateFavoriteButton();
+
+        const out = {};
+        out.historyEmpty = document.querySelectorAll('#recent-list .lib-item').length === 0;
+        out.favEmptyHintVisible = !document.getElementById('favorites-empty').hidden;
+        // Disabled-state wiring: simulate "no file open"
+        const savedPath = state.filePath;
+        state.filePath = null;
+        updateFavoriteButton();
+        out.favBtnDisabled = document.getElementById('btn-favorite').disabled;
+        state.filePath = savedPath;
+        updateFavoriteButton();
+
+        // Open the file → history entry appears with meta time, fav button enables
+        return loadFile(${JSON.stringify(sample)}).then(async () => {
+            const items = document.querySelectorAll('#recent-list .lib-item');
+            out.historyCount = items.length;
+            out.historyHasMeta = !!(items[0] && items[0].querySelector('.lib-meta') && items[0].querySelector('.lib-meta').textContent);
+            out.historyActive = !!(items[0] && items[0].classList.contains('lib-active'));
+            out.favBtnEnabled = !document.getElementById('btn-favorite').disabled;
+
+            // Favorite via title-bar button → goes into the active (default) collection
+            document.getElementById('btn-favorite').click();
+            out.favCount = document.querySelectorAll('#favorites-list .lib-item').length;
+            out.favStarred = document.getElementById('btn-favorite').textContent === '★';
+            out.favStored = (() => {
+                const cols = JSON.parse(localStorage.getItem('mpr-collections') || '[]');
+                const def = cols.find((c) => c.id === 'default');
+                return !!(def && def.paths.length === 1);
+            })();
+            out.tabCount = document.querySelectorAll('#collection-tabs .collection-tab:not(.add)').length;
+            out.defaultTabActive = !!document.querySelector('#collection-tabs .collection-tab.active');
+
+            // Unfavorite via the star inside the history row
+            items[0].querySelector('.lib-star').click();
+            out.favRemoved = document.querySelectorAll('#favorites-list .lib-item').length === 0;
+            out.favUnstarred = document.getElementById('btn-favorite').textContent === '☆';
+
+            // Re-favorite, then test filter box
+            document.getElementById('btn-favorite').click();
+            const filter = document.getElementById('lib-filter');
+            filter.value = 'nomatchxyz';
+            filter.dispatchEvent(new Event('input'));
+            out.filterHides = document.querySelectorAll('#recent-list .lib-item').length === 0;
+            filter.value = 'sample';
+            filter.dispatchEvent(new Event('input'));
+            out.filterShows = document.querySelectorAll('#recent-list .lib-item').length === 1;
+            filter.value = '';
+            filter.dispatchEvent(new Event('input'));
+
+            // Missing-file entry gets lib-missing class
+            LS.set('mpr-history', Library.recordOpen(getHistory(), 'Z:\\\\no-such-file-xyz.md'));
+            renderHistoryList();
+            const missing = document.querySelector('#recent-list .lib-item.lib-missing');
+            out.missingMarked = !!missing;
+            out.missingMeta = !!(missing && missing.querySelector('.lib-meta').textContent === '已失效');
+
+            // Remove entry via ✕ button
+            const before = JSON.parse(localStorage.getItem('mpr-history')).length;
+            missing.querySelector('.lib-remove').click();
+            out.removeWorks = JSON.parse(localStorage.getItem('mpr-history')).length === before - 1;
+
+            // Reading position persistence (poll: rAF + 400ms debounce in app).
+            // Use behavior:'instant' everywhere — the viewer's CSS scroll-behavior
+            // is smooth, and a lingering animation would re-scroll after cleanup.
+            const viewer = document.getElementById('content-viewer');
+            viewer.scrollTo({ top: Math.floor((viewer.scrollHeight - viewer.clientHeight) / 2), behavior: 'instant' });
+            viewer.dispatchEvent(new Event('scroll'));
+            const poll = (fn, timeout) => new Promise((res) => {
+                const t0 = Date.now();
+                const tick = () => {
+                    let v;
+                    try { v = fn(); } catch { v = false; }
+                    if (v || Date.now() - t0 > timeout) res(v);
+                    else setTimeout(tick, 100);
+                };
+                tick();
+            });
+            out.posSaved = await poll(() => {
+                const pos = JSON.parse(localStorage.getItem('mpr-readpos') || '{}');
+                const keys = Object.keys(pos);
+                return keys.length >= 1 && typeof pos[keys[0]] === 'number';
+            }, 3000);
+
+            // Leave the viewer at the top so later overlay tests see the pristine state.
+            // The app hides #btn-back-top inside a rAF scroll callback, and frames are
+            // throttled in a show:false window — poll instead of fixed-sleeping.
+            viewer.scrollTo({ top: 0, behavior: 'instant' });
+            viewer.dispatchEvent(new Event('scroll'));
+            const pollTop = (fn, timeout) => new Promise((res) => {
+                const t0 = Date.now();
+                const tick = () => {
+                    let v;
+                    try { v = fn(); } catch { v = false; }
+                    if (v || Date.now() - t0 > timeout) res(v);
+                    else setTimeout(tick, 100);
+                };
+                tick();
+            });
+            await pollTop(() => document.getElementById('btn-back-top').hidden === true, 3000);
+            return out;
+        });
+    })()`);
+    ok('history starts empty', lib.historyEmpty, JSON.stringify(lib));
+    ok('favorites empty hint visible', lib.favEmptyHintVisible);
+    ok('favorite button disabled without file', lib.favBtnDisabled);
+    ok('history entry recorded on open', lib.historyCount >= 1, `got ${lib.historyCount}`);
+    ok('history entry shows relative time', lib.historyHasMeta);
+    ok('current file highlighted in history', lib.historyActive);
+    ok('favorite button enables with file open', lib.favBtnEnabled);
+    ok('favorite adds to favorites list', lib.favCount === 1, JSON.stringify(lib));
+    ok('favorite button shows ★ when starred', lib.favStarred);
+    ok('favorite persisted to collections storage', lib.favStored);
+    ok('collection tabs rendered with default active', lib.tabCount >= 1 && lib.defaultTabActive, JSON.stringify(lib));
+    ok('unfavorite via history star works', lib.favRemoved && lib.favUnstarred);
+    ok('history filter hides non-matches', lib.filterHides);
+    ok('history filter shows matches', lib.filterShows);
+    ok('missing file entry marked', lib.missingMarked && lib.missingMeta);
+    ok('history entry removal works', lib.removeWorks);
+    ok('reading position saved on scroll', lib.posSaved, JSON.stringify(lib));
+
+    // 10b. Custom collections: create → favorite into → rename → delete → persistence
+    const cols = await win.webContents.executeJavaScript(`(async () => {
+        const out = {};
+        // Create a collection through the real UI flow (prompt bar + Enter)
+        document.getElementById('btn-new-collection').click();
+        out.promptVisible = !document.getElementById('collection-prompt').hidden;
+        const input = document.getElementById('collection-prompt-input');
+        input.value = '测试收藏夹';
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        out.created = JSON.parse(localStorage.getItem('mpr-collections') || '[]').some((c) => c.name === '测试收藏夹');
+        out.promptHiddenAfter = document.getElementById('collection-prompt').hidden;
+        out.tabAdded = document.querySelectorAll('#collection-tabs .collection-tab:not(.add)').length === 2;
+
+        // The new collection becomes active; favorite the open file into it
+        const favBtn = document.getElementById('btn-favorite');
+        out.newTabActive = !!document.querySelector('#collection-tabs .collection-tab.active');
+        out.newTabName = document.querySelector('#collection-tabs .collection-tab.active') ? document.querySelector('#collection-tabs .collection-tab.active').textContent : '';
+        favBtn.click(); // should ADD to active collection (it was favorited in default earlier, but active is now the new one → ☆ state)
+        out.memberAfterClick1 = (() => {
+            const c = JSON.parse(localStorage.getItem('mpr-collections')).find((x) => x.name === '测试收藏夹');
+            return c ? c.paths.length : -1;
+        })();
+        favBtn.click(); // toggle off
+        out.memberAfterClick2 = (() => {
+            const c = JSON.parse(localStorage.getItem('mpr-collections')).find((x) => x.name === '测试收藏夹');
+            return c ? c.paths.length : -1;
+        })();
+        favBtn.click(); // back on, leave 1 member for rename/delete checks
+        out.listShowsMember = document.querySelectorAll('#favorites-list .lib-item').length;
+
+        // Duplicate name is rejected (prompt stays open so the user can fix it)
+        const before = JSON.parse(localStorage.getItem('mpr-collections')).length;
+        startNewCollection();
+        input.value = '测试收藏夹';
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        out.dupRejected = JSON.parse(localStorage.getItem('mpr-collections')).length === before
+            && !document.getElementById('collection-prompt').hidden;
+        hideCollectionPrompt();
+
+        // Rename via Library (context menu path is covered by unit tests in smoke)
+        const targetId = JSON.parse(localStorage.getItem('mpr-collections')).find((c) => c.name === '测试收藏夹').id;
+        setCollections(Library.renameCollection(getCollections(), targetId, '改名后'));
+        renderCollections();
+        out.renamed = JSON.parse(localStorage.getItem('mpr-collections')).some((c) => c.name === '改名后');
+
+        // Delete via confirmation dialog: confirm button removes the collection
+        const delCollection = { id: targetId, name: '改名后', paths: [] };
+        showDeleteCollectionDialog(delCollection);
+        out.dialogVisible = !!deleteDialogEl && deleteDialogEl.querySelector('.confirm-dialog') !== null;
+        out.dialogText = deleteDialogEl ? deleteDialogEl.textContent : '';
+        // Cancel keeps the collection
+        deleteDialogEl.querySelector('[data-action="cancel"]').click();
+        out.cancelKeeps = !!JSON.parse(localStorage.getItem('mpr-collections')).some((c) => c.id === targetId) && !deleteDialogEl;
+        // Reopen, confirm via Escape-free path: click the danger button
+        showDeleteCollectionDialog(delCollection);
+        deleteDialogEl.querySelector('[data-action="confirm"]').click();
+        out.deleted = !JSON.parse(localStorage.getItem('mpr-collections')).some((c) => c.id === targetId);
+        out.dialogClosedAfterConfirm = !deleteDialogEl;
+        out.activeFellBack = state.activeCollectionId === 'default' || JSON.parse(localStorage.getItem('mpr-collections')).some((c) => c.id === state.activeCollectionId);
+
+        // Legacy flat favorites migration
+        localStorage.setItem('mpr-favorites', JSON.stringify(['C:\\\\legacy-a.md', 'C:\\\\legacy-b.md']));
+        localStorage.removeItem('mpr-collections');
+        localStorage.removeItem('mpr-active-collection');
+        state.activeCollectionId = 'default';
+        migrateLegacyFavorites();
+        const migrated = JSON.parse(localStorage.getItem('mpr-collections') || '[]');
+        out.migrated = migrated.length === 1 && migrated[0].id === 'default' && migrated[0].paths.length === 2;
+        out.legacyKeyRemoved = localStorage.getItem('mpr-favorites') === null;
+
+        // Clean up test state
+        localStorage.removeItem('mpr-collections');
+        localStorage.removeItem('mpr-active-collection');
+        state.activeCollectionId = 'default';
+        renderLibrary();
+        updateFavoriteButton();
+        return out;
+    })()`);
+    ok('collection prompt opens', cols.promptVisible);
+    ok('collection created via prompt', cols.created);
+    ok('prompt hides after commit', cols.promptHiddenAfter);
+    ok('new collection tab added', cols.tabAdded);
+    ok('new collection becomes active', cols.newTabActive && cols.newTabName === '测试收藏夹', JSON.stringify(cols));
+    ok('favorite toggles membership in active collection', cols.memberAfterClick1 === 1 && cols.memberAfterClick2 === 0, JSON.stringify(cols));
+    ok('active collection list reflects membership', cols.listShowsMember === 1, JSON.stringify(cols));
+    ok('duplicate collection name rejected', cols.dupRejected);
+    ok('collection rename works', cols.renamed);
+    ok('delete confirmation dialog opens with collection name', cols.dialogVisible && cols.dialogText.includes('改名后'), JSON.stringify(cols));
+    ok('cancel keeps the collection', cols.cancelKeeps);
+    ok('collection delete via dialog confirm works', cols.deleted && cols.dialogClosedAfterConfirm && cols.activeFellBack);
+    ok('legacy flat favorites migrate to default collection', cols.migrated && cols.legacyKeyRemoved, JSON.stringify(cols));
 
     // 11. Mermaid export path renders an SVG string (no save dialog — stub the IPC)
     const exportSvg = await win.webContents.executeJavaScript(`(async () => {
@@ -191,14 +433,20 @@ app.whenReady().then(async () => {
     ok('fullscreen SVG has real size', fsTest.svgW > 50 && fsTest.svgH > 50, JSON.stringify(fsTest));
     ok('no mermaid error in fullscreen', !fsTest.errorMsg, fsTest.errorMsg || '');
 
+    // The dialog close event fires asynchronously (queued task) — let it land
+    // before test 16 reopens the dialog, otherwise it clears test 16's figure.
+    await new Promise((r) => setTimeout(r, 200));
+
     // 16. Zoom/pan interaction: wheel zoom clamps at 20x, drag pans, dblclick resets
     const zoomTest = await win.webContents.executeJavaScript(`(async () => {
         // Test 15 closed the dialog (which clears content) — reopen it
         const btn = document.querySelector('.mermaid-btn[data-action="fullscreen"]');
         btn.click();
-        await new Promise((r) => setTimeout(r, 1200));
+        // Poll until mermaid has rendered the figure (fixed sleeps are racy under load)
         const content = document.getElementById('fullscreen-content');
         const fig = () => content.querySelector('.mermaid');
+        const t0 = Date.now();
+        while (!fig() && Date.now() - t0 < 10000) await new Promise((r) => setTimeout(r, 100));
         const out = {};
         const fireWheel = (deltaY, cx, cy) => content.dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
         const fireMouse = (type, x, y) => (type === 'mousedown' ? content : window).dispatchEvent(new MouseEvent(type, { clientX: x, clientY: y, button: 0, bubbles: true }));
@@ -206,10 +454,17 @@ app.whenReady().then(async () => {
         // Zoom in hard: scale must clamp at exactly 20 (string parsing, no regex escaping layers)
         const cx = Math.floor(innerWidth / 2), cy = Math.floor(innerHeight / 2);
         for (let i = 0; i < 60; i++) fireWheel(-120, cx + 100, cy);
+        // .mermaid has a 0.1s transform transition — let it settle before measuring
+        // rects, otherwise the before-rect captures a mid-animation state and the
+        // pan delta is polluted by the scale interpolation.
+        await new Promise((r) => setTimeout(r, 250));
         const t1 = fig().style.transform; // e.g. "translate(-12px, 0px) scale(20)"
         out.maxScale = parseFloat(t1.slice(t1.indexOf('scale(') + 6));
 
-        // Drag pan moves the figure
+        // Drag pan moves the figure. NOTE: in a show:false window frames are not
+        // rendered, so the CSS transform transition never advances and rects stay
+        // stale — disable the transition so computed transform == style transform.
+        fig().style.transition = 'none';
         const before = fig().getBoundingClientRect();
         fireMouse('mousedown', cx, cy);
         fireMouse('mousemove', cx - 150, cy - 80);

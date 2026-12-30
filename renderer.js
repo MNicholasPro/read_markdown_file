@@ -25,6 +25,7 @@ const state = {
     searchHits: [],
     searchIndex: -1,
     fontSize: 17,
+    activeCollectionId: 'default', // Library.DEFAULT_COLLECTION_ID (see lib/library.js)
 };
 
 const LS = {
@@ -252,6 +253,9 @@ fullscreenDialog.addEventListener('click', (e) => {
 });
 
 fullscreenDialog.addEventListener('close', () => {
+    // The close event is delivered asynchronously; if the dialog was already
+    // reopened by then, this stale event must not wipe the fresh figure.
+    if (fullscreenDialog.open) return;
     fullscreenContent.innerHTML = '';
     resetFsView();
 });
@@ -577,6 +581,7 @@ $('#content-viewer').addEventListener('scroll', () => {
         $('#status-progress').textContent = pct + '%';
         $('#btn-back-top').hidden = viewer.scrollTop < 400;
         updateScrollSpy();
+        saveReadPos(state.filePath, pct);
     });
 }, { passive: true });
 
@@ -606,37 +611,472 @@ function updateStatus(filePath) {
 }
 
 /* ============================================================
-   Recent files
+   Library: reading history & favorites (persisted)
    ============================================================ */
 
-function getRecents() { return LS.get('mpr-recents', []); }
+const Library = require(path.join(__dirname, 'lib', 'library.js'));
 
-function pushRecent(filePath) {
-    let recents = getRecents().filter((p) => p !== filePath);
-    recents.unshift(filePath);
-    recents = recents.slice(0, 8);
-    LS.set('mpr-recents', recents);
-    renderRecents();
+function getHistory() {
+    const raw = LS.get('mpr-history', []);
+    return Array.isArray(raw) ? raw : [];
 }
 
-function renderRecents() {
+/* ---- Collections (custom favorite groups) ----
+   Model in localStorage 'mpr-collections': [{ id, name, paths[], createdAt }]
+   Legacy flat 'mpr-favorites' is migrated into the default collection on first run. */
+
+function getCollections() {
+    return Library.ensureDefault(LS.get('mpr-collections', null));
+}
+
+function setCollections(list) {
+    LS.set('mpr-collections', list);
+}
+
+function getActiveCollectionId() {
+    const list = getCollections();
+    return list.some((c) => c.id === state.activeCollectionId) ? state.activeCollectionId : list[0].id;
+}
+
+function migrateLegacyFavorites() {
+    if (LS.get('mpr-collections', null) !== null) return;
+    const legacy = LS.get('mpr-favorites', null);
+    if (!Array.isArray(legacy) || !legacy.length) return;
+    setCollections(Library.migrateFavoritesToCollections(legacy));
+    try { localStorage.removeItem('mpr-favorites'); } catch { /* quota */ }
+}
+
+function toggleFavoriteInActive(filePath) {
+    if (typeof filePath !== 'string' || !filePath.trim()) return;
+    const id = getActiveCollectionId();
+    const { collections, added } = Library.togglePathInCollection(getCollections(), id, filePath);
+    setCollections(collections);
+    renderCollections();
+    updateFavoriteButton();
+    const col = collections.find((c) => c.id === id);
+    toast(added ? `已加入收藏夹「${col ? col.name : ''}」：${baseName(filePath)}` : `已取消收藏：${baseName(filePath)}`, 'success');
+}
+
+function toggleCurrentFavorite() {
+    if (!state.filePath) { toast('请先打开一个文件', 'info'); return; }
+    toggleFavoriteInActive(state.filePath);
+}
+
+function fileExists(p) {
+    try {
+        const st = fs.statSync(p, { throwIfNoEntry: false });
+        return !!(st && st.isFile());
+    } catch { return false; }
+}
+
+/* One-time migration from the legacy plain-string recent list */
+function migrateLegacyRecents() {
+    if (LS.get('mpr-history', null) !== null) return;
+    const legacy = LS.get('mpr-recents', null);
+    if (!Array.isArray(legacy) || !legacy.length) return;
+    LS.set('mpr-history', Library.migrateRecents(legacy));
+    try { localStorage.removeItem('mpr-recents'); } catch { /* quota */ }
+}
+
+function recordHistoryOpen(filePath) {
+    LS.set('mpr-history', Library.recordOpen(getHistory(), filePath));
+    renderLibrary();
+}
+
+function removeHistoryEntry(filePath) {
+    LS.set('mpr-history', Library.removeEntry(getHistory(), filePath));
+    renderLibrary();
+}
+
+/* ---- Reading position memory ---- */
+
+function getReadPos() {
+    const v = LS.get('mpr-readpos', {});
+    return v && typeof v === 'object' ? v : {};
+}
+
+let posSaveTimer = null;
+function saveReadPos(filePath, pct) {
+    if (!filePath) return;
+    clearTimeout(posSaveTimer);
+    posSaveTimer = setTimeout(() => {
+        const map = getReadPos();
+        map[Library.normalizeKey(filePath)] = pct;
+        LS.set('mpr-readpos', map);
+    }, 400);
+}
+
+function restoreReadingPosition(filePath) {
+    const pct = getReadPos()[Library.normalizeKey(filePath)];
+    if (typeof pct !== 'number' || pct <= 1 || pct >= 99) return;
+    // Mermaid rendering can change content height; restore after layout settles
+    setTimeout(() => {
+        const viewer = $('#content-viewer');
+        const max = viewer.scrollHeight - viewer.clientHeight;
+        if (max > 0) viewer.scrollTop = Math.round((max * pct) / 100);
+    }, 350);
+    toast(`已恢复到上次阅读位置（约 ${Math.round(pct)}%）`, 'info');
+}
+
+/* ---- Rendering ---- */
+
+function makeLibBtn(text, cls, title) {
+    const b = document.createElement('button');
+    b.className = cls;
+    b.textContent = text;
+    b.title = title;
+    return b;
+}
+
+function renderHistoryList() {
     const list = $('#recent-list');
     list.innerHTML = '';
-    const recents = getRecents();
-    if (!recents.length) {
-        list.innerHTML = '<li class="recent-empty">暂无最近文件</li>';
+    const filter = ($('#lib-filter').value || '').trim().toLowerCase();
+    let entries = getHistory();
+    if (filter) entries = entries.filter((h) => baseName(h.path).toLowerCase().includes(filter));
+
+    if (!entries.length) {
+        list.innerHTML = `<li class="recent-empty">${filter ? '没有匹配的记录' : '暂无历史记录'}</li>`;
         return;
     }
-    recents.forEach((p) => {
+
+    const now = Date.now();
+    const collections = getCollections();
+    const activeId = getActiveCollectionId();
+    const activeKey = state.filePath ? Library.normalizeKey(state.filePath) : '';
+
+    entries.forEach((h) => {
+        const exists = fileExists(h.path);
+        const fav = Library.isInCollection(collections, activeId, h.path);
+
         const li = document.createElement('li');
-        const btn = document.createElement('button');
-        btn.textContent = baseName(p);
-        btn.title = p;
-        btn.addEventListener('click', () => loadFile(p));
-        li.appendChild(btn);
+        li.className = 'lib-item';
+        li.dataset.path = h.path;
+        if (!exists) li.classList.add('lib-missing');
+        if (activeKey && Library.normalizeKey(h.path) === activeKey) li.classList.add('lib-active');
+
+        const main = document.createElement('button');
+        main.className = 'lib-main';
+        main.title = exists ? h.path : '文件不存在或已被移动';
+        const name = document.createElement('span');
+        name.className = 'lib-name';
+        name.textContent = baseName(h.path);
+        const meta = document.createElement('span');
+        meta.className = 'lib-meta';
+        meta.textContent = exists ? Library.formatRelativeTime(h.lastRead, now) : '已失效';
+        main.appendChild(name);
+        main.appendChild(meta);
+        main.addEventListener('click', () => {
+            if (!exists) { toast('文件不存在，可能已被移动或删除', 'error'); return; }
+            loadFile(h.path);
+        });
+
+        const star = makeLibBtn(fav ? '★' : '☆', 'lib-action lib-star', fav ? '从当前收藏夹移除' : '加入当前收藏夹');
+        if (fav) star.classList.add('is-fav');
+        star.addEventListener('click', (e) => { e.stopPropagation(); toggleFavoriteInActive(h.path); });
+
+        const reveal = makeLibBtn('📁', 'lib-action', '在文件夹中显示');
+        reveal.addEventListener('click', (e) => { e.stopPropagation(); ipcRenderer.send('show-in-folder', h.path); });
+
+        const remove = makeLibBtn('✕', 'lib-action lib-remove', '从历史记录移除');
+        remove.addEventListener('click', (e) => { e.stopPropagation(); removeHistoryEntry(h.path); toast('已从历史记录移除', 'info'); });
+
+        li.append(main, star, reveal, remove);
         list.appendChild(li);
     });
 }
+
+/* ---- Collections UI: tabs + member list ---- */
+
+function renderCollectionTabs() {
+    const wrap = $('#collection-tabs');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    const collections = getCollections();
+    const activeId = getActiveCollectionId();
+
+    collections.forEach((c) => {
+        const tab = document.createElement('button');
+        tab.className = 'collection-tab' + (c.id === activeId ? ' active' : '');
+        tab.title = c.id === Library.DEFAULT_COLLECTION_ID
+            ? `${c.name}（${c.paths.length} 个文件）`
+            : `${c.name}（${c.paths.length} 个文件）— 右键重命名/删除`;
+        tab.textContent = c.name;
+        tab.dataset.id = c.id;
+        tab.addEventListener('click', () => {
+            if (state.activeCollectionId === c.id) return;
+            state.activeCollectionId = c.id;
+            LS.set('mpr-active-collection', c.id);
+            renderCollections();
+            updateFavoriteButton();
+        });
+        tab.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            if (c.id === Library.DEFAULT_COLLECTION_ID) return; // default can't be renamed/deleted
+            openCollectionMenu(e, c);
+        });
+        wrap.appendChild(tab);
+    });
+
+    const add = document.createElement('button');
+    add.className = 'collection-tab add';
+    add.title = '新建收藏夹';
+    add.textContent = '＋';
+    add.addEventListener('click', startNewCollection);
+    wrap.appendChild(add);
+}
+
+function renderActiveCollectionFiles() {
+    const list = $('#favorites-list');
+    const emptyEl = $('#favorites-empty');
+    if (!list) return;
+    list.innerHTML = '';
+
+    const collections = getCollections();
+    const activeId = getActiveCollectionId();
+    const col = collections.find((c) => c.id === activeId);
+    const paths = col ? col.paths : [];
+    const emptyHint = $('#collection-empty-hint');
+    if (emptyHint) emptyHint.hidden = paths.length > 0;
+    if (emptyEl) emptyEl.hidden = paths.length > 0;
+
+    const activeKey = state.filePath ? Library.normalizeKey(state.filePath) : '';
+
+    paths.forEach((p) => {
+        const exists = fileExists(p);
+        const li = document.createElement('li');
+        li.className = 'lib-item';
+        li.dataset.path = p;
+        if (!exists) li.classList.add('lib-missing');
+        if (activeKey && Library.normalizeKey(p) === activeKey) li.classList.add('lib-active');
+
+        const main = document.createElement('button');
+        main.className = 'lib-main';
+        main.title = exists ? p : '文件不存在或已被移动';
+        const name = document.createElement('span');
+        name.className = 'lib-name';
+        name.textContent = baseName(p);
+        main.appendChild(name);
+        main.addEventListener('click', () => {
+            if (!exists) { toast('文件不存在，可能已被移动或删除', 'error'); return; }
+            loadFile(p);
+        });
+
+        const star = makeLibBtn('★', 'lib-action lib-star is-fav', '从当前收藏夹移除');
+        star.addEventListener('click', (e) => { e.stopPropagation(); toggleFavoriteInActive(p); });
+
+        const reveal = makeLibBtn('📁', 'lib-action', '在文件夹中显示');
+        reveal.addEventListener('click', (e) => { e.stopPropagation(); ipcRenderer.send('show-in-folder', p); });
+
+        li.append(main, star, reveal);
+        list.appendChild(li);
+    });
+}
+
+function renderCollections() {
+    renderCollectionTabs();
+    renderActiveCollectionFiles();
+}
+
+/* ---- Collection creation / rename / delete (inline prompt bar) ---- */
+
+let promptBarMode = null; // 'new' | 'rename'
+let promptBarTargetId = null;
+
+function showCollectionPrompt(mode, targetId, initial) {
+    promptBarMode = mode;
+    promptBarTargetId = targetId;
+    const bar = $('#collection-prompt');
+    const input = $('#collection-prompt-input');
+    bar.hidden = false;
+    $('#collection-prompt-label').textContent = mode === 'new' ? '新收藏夹名称：' : '重命名为：';
+    input.value = initial || '';
+    input.focus();
+    input.select();
+}
+
+function hideCollectionPrompt() {
+    promptBarMode = null;
+    promptBarTargetId = null;
+    const bar = $('#collection-prompt');
+    if (bar) bar.hidden = true;
+    const input = $('#collection-prompt-input');
+    if (input) input.value = '';
+}
+
+function commitCollectionPrompt() {
+    const input = $('#collection-prompt-input');
+    const name = (input.value || '').trim();
+    if (promptBarMode === 'new') {
+        const next = Library.createCollection(getCollections(), name);
+        if (!next) { toast('收藏夹名称不能为空或重复', 'error'); return; }
+        setCollections(next);
+        const created = next[next.length - 1];
+        state.activeCollectionId = created.id;
+        LS.set('mpr-active-collection', created.id);
+        toast(`已创建收藏夹「${created.name}」`, 'success');
+    } else if (promptBarMode === 'rename') {
+        const next = Library.renameCollection(getCollections(), promptBarTargetId, name);
+        if (!next) { toast('收藏夹名称不能为空或重复', 'error'); return; }
+        setCollections(next);
+        toast(`已重命名为「${name}」`, 'success');
+    }
+    hideCollectionPrompt();
+    renderCollections();
+    updateFavoriteButton();
+}
+
+function startNewCollection() {
+    showCollectionPrompt('new', null, '');
+}
+
+/* Right-click menu for custom collections (rename / delete) */
+let collectionMenuEl = null;
+function closeCollectionMenu() {
+    if (collectionMenuEl) { collectionMenuEl.remove(); collectionMenuEl = null; }
+}
+
+function openCollectionMenu(e, collection) {
+    closeCollectionMenu();
+    const menu = document.createElement('div');
+    menu.className = 'context-menu';
+    menu.style.left = `${e.clientX}px`;
+    menu.style.top = `${e.clientY}px`;
+
+    const rename = document.createElement('button');
+    rename.textContent = '✏️ 重命名';
+    rename.addEventListener('click', () => {
+        closeCollectionMenu();
+        showCollectionPrompt('rename', collection.id, collection.name);
+    });
+    const del = document.createElement('button');
+    del.textContent = '🗑️ 删除收藏夹';
+    del.addEventListener('click', () => {
+        closeCollectionMenu();
+        showDeleteCollectionDialog(collection);
+    });
+    menu.append(rename, del);
+    document.body.appendChild(menu);
+    collectionMenuEl = menu;
+    // Keep the menu inside the viewport
+    const r = menu.getBoundingClientRect();
+    if (r.bottom > window.innerHeight) menu.style.top = `${Math.max(0, window.innerHeight - r.height - 8)}px`;
+    if (r.right > window.innerWidth) menu.style.left = `${Math.max(0, window.innerWidth - r.width - 8)}px`;
+}
+
+document.addEventListener('click', (e) => {
+    if (collectionMenuEl && !collectionMenuEl.contains(e.target)) closeCollectionMenu();
+});
+
+/* ---- Delete collection confirmation dialog ---- */
+let deleteDialogEl = null;
+
+function showDeleteCollectionDialog(collection) {
+    closeDeleteDialog();
+    
+    const dialog = document.createElement('div');
+    dialog.className = 'confirm-dialog-overlay';
+    dialog.innerHTML = `
+        <div class="confirm-dialog">
+            <h3>删除收藏夹</h3>
+            <p>确定要删除收藏夹「${escapeHtml(collection.name)}」吗？</p>
+            <p class="hint">此操作将同时删除该收藏夹中的 ${collection.paths.length} 个收藏文件引用（不会删除实际文件）。</p>
+            <div class="confirm-dialog-actions">
+                <button class="secondary-btn" data-action="cancel">取消</button>
+                <button class="danger-btn" data-action="confirm">删除</button>
+            </div>
+        </div>
+    `;
+    
+    dialog.addEventListener('click', (e) => {
+        if (e.target === dialog) closeDeleteDialog();
+    });
+    
+    dialog.querySelector('[data-action="cancel"]').addEventListener('click', closeDeleteDialog);
+    dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => {
+        closeDeleteDialog();
+        performDeleteCollection(collection);
+    });
+    
+    document.body.appendChild(dialog);
+    deleteDialogEl = dialog;
+}
+
+function closeDeleteDialog() {
+    if (deleteDialogEl) {
+        deleteDialogEl.remove();
+        deleteDialogEl = null;
+    }
+}
+
+function performDeleteCollection(collection) {
+    const next = Library.deleteCollection(getCollections(), collection.id);
+    setCollections(next);
+    if (state.activeCollectionId === collection.id) {
+        state.activeCollectionId = Library.DEFAULT_COLLECTION_ID;
+        LS.set('mpr-active-collection', Library.DEFAULT_COLLECTION_ID);
+    }
+    toast(`已删除收藏夹「${collection.name}」`, 'success');
+    renderCollections();
+    updateFavoriteButton();
+}
+
+function renderLibrary() {
+    renderHistoryList();
+    renderCollections();
+}
+
+/* Two-step confirm for clearing history */
+let clearArmed = false;
+let clearTimer = null;
+function disarmClear() {
+    clearTimeout(clearTimer);
+    clearArmed = false;
+    const btn = $('#btn-clear-history');
+    btn.textContent = '清空';
+    btn.classList.remove('armed');
+}
+
+$('#btn-clear-history').onclick = () => {
+    if (!getHistory().length) { toast('历史记录已经是空的', 'info'); return; }
+    if (!clearArmed) {
+        clearArmed = true;
+        const btn = $('#btn-clear-history');
+        btn.textContent = '确认清空？';
+        btn.classList.add('armed');
+        clearTimer = setTimeout(disarmClear, 3000);
+        return;
+    }
+    LS.set('mpr-history', []);
+    disarmClear();
+    renderLibrary();
+    toast('历史记录已清空', 'success');
+};
+
+$('#lib-filter').addEventListener('input', renderHistoryList);
+
+function updateFavoriteButton() {
+    const btn = $('#btn-favorite');
+    const has = !!state.filePath;
+    btn.disabled = !has;
+    const col = getCollections().find((c) => c.id === getActiveCollectionId());
+    const fav = has && !!col && Library.isInCollection(getCollections(), col.id, state.filePath);
+    btn.textContent = fav ? '★' : '☆';
+    btn.classList.toggle('is-fav', fav);
+    btn.title = has
+        ? (fav ? `从「${col.name}」移除 (Ctrl+Shift+F)` : `收藏到「${col.name}」(Ctrl+Shift+F)`)
+        : '打开文件后可收藏';
+}
+
+$('#btn-favorite').onclick = toggleCurrentFavorite;
+$('#btn-new-collection').onclick = startNewCollection;
+
+/* Prompt bar: Enter commits, Escape cancels (handled globally); blur keeps it open
+   so a stray click doesn't lose the user's input */
+$('#collection-prompt-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); commitCollectionPrompt(); }
+    else if (e.key === 'Escape') { e.preventDefault(); hideCollectionPrompt(); e.stopPropagation(); }
+});
 
 /* ============================================================
    File loading
@@ -667,10 +1107,12 @@ async function loadFile(filePath) {
         state.rawMarkdown = content;
 
         renderMarkdown(content);
-        pushRecent(filePath);
+        recordHistoryOpen(filePath);
         updateStatus(filePath);
+        updateFavoriteButton();
         clearSearch();
         $('#content-viewer').scrollTop = 0;
+        restoreReadingPosition(filePath);
         toast(`已打开：${baseName(filePath)}`, 'success');
     } catch (err) {
         console.error('Failed to load file:', err);
@@ -971,6 +1413,9 @@ window.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) {
         if (e.key === 'Escape') {
+            if (deleteDialogEl) { closeDeleteDialog(); return; }
+            if (collectionMenuEl) { closeCollectionMenu(); return; }
+            if (!$('#collection-prompt').hidden) { hideCollectionPrompt(); return; }
             if (!lightbox.hidden) { closeLightbox(); return; }
             if (!searchbar.hidden) { closeSearch(); return; }
             if (fullscreenDialog.open) { fullscreenDialog.close(); return; }
@@ -980,6 +1425,7 @@ window.addEventListener('keydown', (e) => {
 
     const key = e.key.toLowerCase();
     if (key === 'o') { e.preventDefault(); openFileDialog(); }
+    else if (key === 'f' && e.shiftKey) { e.preventDefault(); toggleCurrentFavorite(); }
     else if (key === 'f') { e.preventDefault(); openSearch(); }
     else if (key === 's') { e.preventDefault(); exportHtml(); }
     else if (key === 'p') { e.preventDefault(); window.print(); }
@@ -995,7 +1441,16 @@ window.addEventListener('keydown', (e) => {
    ============================================================ */
 
 initMermaid();
-renderRecents();
+migrateLegacyRecents();
+migrateLegacyFavorites();
+(function restoreActiveCollection() {
+    const saved = LS.get('mpr-active-collection', null);
+    if (typeof saved === 'string' && getCollections().some((c) => c.id === saved)) {
+        state.activeCollectionId = saved;
+    }
+})();
+renderLibrary();
+updateFavoriteButton();
 updateStatus(null);
 
 // Ask main process for a file passed via CLI / second instance

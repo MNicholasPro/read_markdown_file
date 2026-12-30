@@ -17,6 +17,7 @@
                 <span id="current-file" class="current-file" title=""></span>
             </div>
             <div class="title-actions">
+                <button id="btn-favorite" class="icon-btn" title="收藏当前文件 (Ctrl+Shift+F)" disabled>☆</button>
                 <button id="btn-search" class="icon-btn" title="Search (Ctrl+F)">🔍</button>
                 <button id="btn-export-html" class="icon-btn" title="Export HTML (Ctrl+S)">⬇️</button>
                 <button id="btn-print" class="icon-btn" title="Print (Ctrl+P)">🖨️</button>
@@ -38,7 +39,32 @@
                     <h3>文件 Files</h3>
                     <button id="btn-open" class="primary-btn">打开 Markdown 文件…<span class="kbd-hint">Ctrl+O</span></button>
                     <p class="hint">支持拖拽 .md 文件到窗口打开</p>
+                </section>
+
+                <section class="panel-section lib-section">
+                    <div class="lib-header">
+                        <h3>历史记录 History</h3>
+                        <div class="lib-header-actions">
+                            <input id="lib-filter" class="lib-filter" type="search" placeholder="筛选…" autocomplete="off" title="按文件名筛选">
+                            <button id="btn-clear-history" class="lib-clear" title="清空历史记录">清空</button>
+                        </div>
+                    </div>
                     <ul id="recent-list" class="recent-list"></ul>
+                </section>
+
+                <section class="panel-section lib-section">
+                    <div class="lib-header">
+                        <h3>收藏夹 Collections</h3>
+                        <button id="btn-new-collection" class="lib-clear" title="新建收藏夹">＋ 新建</button>
+                    </div>
+                    <div id="collection-tabs" class="collection-tabs"></div>
+                    <div id="collection-prompt" class="collection-prompt" hidden>
+                        <span id="collection-prompt-label" class="hint"></span>
+                        <input id="collection-prompt-input" type="text" placeholder="收藏夹名称（Enter 确认 / Esc 取消）" autocomplete="off">
+                    </div>
+                    <p id="favorites-empty" class="hint lib-empty" hidden>此收藏夹为空 — 点击条目上的 ☆ 或按 Ctrl+Shift+F 收藏当前文件</p>
+                    <ul id="favorites-list" class="recent-list"></ul>
+                    <p class="hint lib-empty-hint">右键点击收藏夹标签可重命名 / 删除</p>
                 </section>
 
                 <section class="panel-section toc-section">
@@ -69,6 +95,7 @@
                     <ul class="shortcut-list">
                         <li><kbd>Ctrl+O</kbd> 打开文件</li>
                         <li><kbd>Ctrl+F</kbd> 文内搜索</li>
+                        <li><kbd>Ctrl+Shift+F</kbd> 收藏当前文件</li>
                         <li><kbd>Ctrl+S</kbd> 导出 HTML</li>
                         <li><kbd>Ctrl+P</kbd> 打印 / PDF</li>
                         <li><kbd>Ctrl+D</kbd> 深色/浅色</li>
@@ -78,7 +105,7 @@
                     </ul>
                 </section>
 
-                <div class="panel-section footer"><p>v1.1.0</p></div>
+                <div class="panel-section footer"><p>v1.2.0</p></div>
             </aside>
 
             <!-- Content area -->
@@ -102,7 +129,7 @@
                                 <p class="hint">或</p>
                                 <button id="btn-open-welcome" class="primary-btn">浏览文件…</button>
                             </div>
-                            <p class="hint">功能：大纲导航 · 文内搜索 · 阅读进度 · 字数统计 · Mermaid 图表（全屏/导出 PNG/SVG）· 导出 HTML · 打印 · 深色主题</p>
+                            <p class="hint">功能：历史阅读记录 · 自定义收藏夹 · 大纲导航 · 文内搜索 · 阅读进度记忆 · 字数统计 · Mermaid 图表（全屏/导出 PNG/SVG）· 导出 HTML · 打印 · 深色主题</p>
                         </div>
                     </article>
                 </div>
