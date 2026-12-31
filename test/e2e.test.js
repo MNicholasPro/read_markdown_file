@@ -371,6 +371,38 @@ app.whenReady().then(async () => {
     })()`);
     ok('mermaid.render produces SVG string', exportSvg === 'ok', exportSvg);
 
+    // 11b. PNG rasterization regression: mermaid SVGs embed <foreignObject>
+    // labels; rasterizing such an SVG via a blob: URL taints the canvas
+    // (SecurityError on toBlob). The export path must go through data: URLs
+    // and yield a real PNG at the diagram's native size (viewBox × scale),
+    // with the aspect ratio preserved — no stretching into a default canvas.
+    const png = await win.webContents.executeJavaScript(`(async () => {
+        try {
+            const src = 'flowchart TD; A[开始]-->B{判断}; B-->|是|C[好]; B-->|否|D[坏];';
+            const svg = await renderMermaidToString(src);
+            const vb = svg.match(/viewBox="([^"]+)"/)[1].split(/[\\s,]+/).map(Number);
+            const native = { w: vb[2], h: vb[3] };
+            const blob = await rasterizeSvgToPng(svg, 1);
+            const buf = Buffer.from(await blob.arrayBuffer());
+            const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20);
+            // aspect ratio must match the viewBox (within 1px rounding)
+            const aspectOk = Math.abs(w / h - native.w / native.h) < 0.01;
+            return {
+                magic: buf.slice(0, 8).toString('hex') === '89504e470d0a1a0a',
+                size: buf.length,
+                type: blob.type,
+                w, h,
+                nativeW: Math.round(native.w), nativeH: Math.round(native.h),
+                aspectOk,
+            };
+        } catch (e) { return { error: e.message }; }
+    })()`);
+    ok('PNG export rasterizes without tainted-canvas error', png.magic === true && png.size > 500 && !png.error, JSON.stringify(png));
+    ok('rasterized blob is image/png', png.type === 'image/png', png.type || '');
+    ok('PNG exports at native diagram size (no default-canvas fallback)',
+        !png.error && Math.abs(png.w - png.nativeW) <= 1 && Math.abs(png.h - png.nativeH) <= 1 && png.aspectOk,
+        JSON.stringify(png));
+
     // 12. No renderer console errors during the whole run
     ok('no renderer console errors', jsErrors.length === 0, jsErrors.join(' | '));
 

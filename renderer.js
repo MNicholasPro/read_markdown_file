@@ -343,6 +343,90 @@ async function renderMermaidToString(source) {
     return svg;
 }
 
+/* Parse the intrinsic size of an SVG: explicit px width/height attributes on
+   the root tag, otherwise the viewBox. Mermaid emits width="100%", so the
+   viewBox is normally the source of truth. Returns null if neither is usable. */
+function parseSvgSize(svgText) {
+    const m = svgText.match(/<svg\b[^>]*>/i);
+    const tag = m ? m[0] : '';
+    const numAttr = (name) => {
+        const a = tag.match(new RegExp('\\s' + name + '="([\\d.]+)px?"', 'i'));
+        return a ? parseFloat(a[1]) : null;
+    };
+    const w = numAttr('width');
+    const h = numAttr('height');
+    if (w > 0 && h > 0) return { w, h };
+    const vb = tag.match(/viewBox="([^"]+)"/i);
+    if (vb) {
+        const p = vb[1].trim().split(/[\s,]+/).map(Number);
+        if (p.length === 4 && p[2] > 0 && p[3] > 0) return { w: p[2], h: p[3] };
+    }
+    return null;
+}
+
+/* Rewrite the root <svg> tag with explicit pixel width/height and drop the
+   max-width style mermaid injects. Without this an <img> of a width="100%"
+   SVG gets Chromium's default viewport and the drawing gets stretched to fit
+   the canvas; with explicit dimensions the rasterized image has the exact
+   aspect ratio of the diagram. */
+function normalizeSvgSize(svgText, w, h) {
+    const W = Math.round(w * 100) / 100;
+    const H = Math.round(h * 100) / 100;
+    return svgText.replace(/<svg\b[^>]*>/i, (tag) => {
+        const out = tag
+            .replace(/\swidth="[^"]*"/i, '')
+            .replace(/\sheight="[^"]*"/i, '')
+            .replace(/max-width\s*:\s*[^;"']*/gi, '');
+        return `${out.slice(0, -1)} width="${W}" height="${H}">`;
+    });
+}
+
+/* Last-resort size probe: attach the SVG offscreen and measure its rendered
+   box. Only reached when the root tag carries neither px dimensions nor a
+   viewBox (mermaid output always has one). */
+function measureSvgOffscreen(svgText) {
+    return new Promise((resolve) => {
+        const holder = document.createElement('div');
+        holder.style.cssText = 'position:absolute;left:-100000px;top:0;visibility:hidden;pointer-events:none;';
+        holder.innerHTML = svgText;
+        document.body.appendChild(holder);
+        const svgEl = holder.querySelector('svg');
+        let size = null;
+        if (svgEl) {
+            svgEl.removeAttribute('width');
+            svgEl.removeAttribute('height');
+            svgEl.style.maxWidth = 'none';
+            const r = svgEl.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) size = { w: r.width, h: r.height };
+        }
+        holder.remove();
+        resolve(size || { w: 800, h: 600 });
+    });
+}
+
+/* Rasterize an SVG string to a PNG blob at the diagram's native size × scale.
+   Mermaid diagrams embed <foreignObject> HTML labels; Chromium taints the
+   canvas ("Tainted canvases may not be exported") when such an SVG is drawn
+   from a blob: URL. A data: URL is the one SVG source Chromium treats as
+   canvas-safe even with foreignObject content, so rasterize via data:. */
+async function rasterizeSvgToPng(svgText, scale = 1) {
+    let size = parseSvgSize(svgText);
+    if (!size) size = await measureSvgOffscreen(svgText);
+    const svg = normalizeSvgSize(svgText, size.w, size.h);
+    const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    const img = await loadImage(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(size.w * scale));
+    canvas.height = Math.max(1, Math.round(size.h * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = document.body.getAttribute('data-theme') === 'dark' ? '#1a1d23' : '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return new Promise((res, rej) => {
+        canvas.toBlob((b) => (b ? res(b) : rej(new Error('PNG 编码失败'))), 'image/png');
+    });
+}
+
 async function exportMermaid(format, source, btn) {
     const original = btn.textContent;
     btn.textContent = '…';
@@ -361,33 +445,16 @@ async function exportMermaid(format, source, btn) {
             return;
         }
 
-        // PNG: rasterize the SVG at 2x
-        const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        try {
-            const img = await loadImage(url);
-            const scale = 2;
-            const canvas = document.createElement('canvas');
-            const rect = { w: img.naturalWidth || img.width || 800, h: img.naturalHeight || img.height || 600 };
-            canvas.width = rect.w * scale;
-            canvas.height = rect.h * scale;
-            const ctx = canvas.getContext('2d');
-            ctx.fillStyle = document.body.getAttribute('data-theme') === 'dark' ? '#1a1d23' : '#ffffff';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-            const pngBlob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
-            const buf = Buffer.from(await pngBlob.arrayBuffer());
-            const saved = await ipcRenderer.invoke('save-file', {
-                defaultPath: `diagram-${Date.now()}.png`,
-                filters: [{ name: 'PNG', extensions: ['png'] }],
-                data: buf.toString('base64'),
-                encoding: 'base64',
-            });
-            if (saved) toast(`已保存 PNG：${baseName(saved)}`, 'success');
-        } finally {
-            URL.revokeObjectURL(url);
-        }
+        // PNG: rasterize at the diagram's native size (1x — 原尺寸导出)
+        const pngBlob = await rasterizeSvgToPng(svgText, 1);
+        const buf = Buffer.from(await pngBlob.arrayBuffer());
+        const saved = await ipcRenderer.invoke('save-file', {
+            defaultPath: `diagram-${Date.now()}.png`,
+            filters: [{ name: 'PNG', extensions: ['png'] }],
+            data: buf.toString('base64'),
+            encoding: 'base64',
+        });
+        if (saved) toast(`已保存 PNG：${baseName(saved)}`, 'success');
     } catch (err) {
         console.error('Export failed:', err);
         toast(`导出失败：${err.message || err}`, 'error', 4000);
